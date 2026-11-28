@@ -579,6 +579,7 @@ private fun DeployPage(prefs: Prefs) {
                 prefs.serverUrl = serverUrl
                 health = h
                 adminDefault = h.defaultCredits.toString()
+                initCredits = h.defaultCredits.toString()
                 ok("连接成功 · v${h.version} · ${h.users} 个账号 · 默认 ${h.defaultCredits} 分")
             } catch (e: Exception) {
                 health = null
