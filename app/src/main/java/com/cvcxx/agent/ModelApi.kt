@@ -112,7 +112,7 @@ class ModelApi(private val context: Context, private val prefs: Prefs) {
                 }
             }
             if (finalText.isBlank()) finalText = "已达到单轮工具调用上限，任务可能没做完。"
-            val cost = if (totalTokens > 0) prefs.spend(totalTokens) else 0
+            val cost = prefs.costFor(totalTokens)
             EngineResult(finalText, totalTokens, cost, logs)
         }
 

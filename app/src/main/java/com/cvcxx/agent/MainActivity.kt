@@ -15,6 +15,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -31,7 +33,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -102,8 +107,14 @@ private fun Root(context: Context) {
     val prefs = remember { Prefs(context) }
     var tab by remember { mutableStateOf(0) }
     var showSettings by remember { mutableStateOf(false) }
-    val pages = listOf("对话", "文件", "语音", "我的")
-    val icons = listOf(Icons.Outlined.ChatBubbleOutline, Icons.Outlined.FolderOpen, Icons.Outlined.GraphicEq, Icons.Outlined.PersonOutline)
+    val pages = listOf("对话", "文件", "语音", "部署", "我的")
+    val icons = listOf(
+        Icons.Outlined.ChatBubbleOutline,
+        Icons.Outlined.FolderOpen,
+        Icons.Outlined.GraphicEq,
+        Icons.Outlined.CloudUpload,
+        Icons.Outlined.PersonOutline,
+    )
 
     Scaffold(
         containerColor = Bg,
@@ -114,7 +125,8 @@ private fun Root(context: Context) {
                     0 -> if (prefs.configured()) prefs.model else "先配置模型"
                     1 -> "本机工作区"
                     2 -> "系统语音 · 后台播放"
-                    else -> "本地账号"
+                    3 -> if (prefs.useServerAccount) "已连 ${prefs.serverUrl}" else "部署后端与管理员"
+                    else -> if (prefs.useServerAccount) "${prefs.serverEmail} · ${prefs.serverRole}" else "本地账号"
                 },
                 onSettings = { showSettings = true },
             )
@@ -144,6 +156,7 @@ private fun Root(context: Context) {
                 0 -> ChatPage(context, prefs, onSettings = { showSettings = true })
                 1 -> FilesPage(context, prefs)
                 2 -> VoicePage(context, prefs)
+                3 -> DeployPage(prefs)
                 else -> MePage(prefs, onSettings = { showSettings = true })
             }
         }
@@ -296,8 +309,8 @@ private fun send(
         onSettings()
         return
     }
-    if (prefs.credits <= 0) {
-        msgs.add(UiMsg("warn", "积分不足。本地账号额度用完，先在「我的」里查看。")); return
+    if (prefs.availableCredits <= 0) {
+        msgs.add(UiMsg("warn", "积分不足。先在「部署」或「我的」里查看账号额度。")); return
     }
     msgs.add(UiMsg("user", text, time()))
     setBusy(true, "正在处理…")
@@ -312,7 +325,17 @@ private fun send(
                     if (ev.kind == "tool") scope.launch { msgs.add(UiMsg("tool", ev.text)) }
                 }
             }
-            msgs.add(UiMsg("assistant", result.text, "本轮 ${result.tokens} tokens · 扣 ${result.cost} 分"))
+            var charged = result.cost
+            if (result.tokens > 0) {
+                if (prefs.useServerAccount) {
+                    val (left, cost) = withContext(Dispatchers.IO) { ServerApi(prefs).spend(result.tokens) }
+                    prefs.serverCredits = left
+                    charged = cost
+                } else {
+                    charged = prefs.spend(result.tokens)
+                }
+            }
+            msgs.add(UiMsg("assistant", result.text, "本轮 ${result.tokens} tokens · 扣 $charged 分"))
             result.toolLog.forEach { msgs.add(UiMsg("tool", it)) }
         } catch (e: Exception) {
             msgs.add(UiMsg("warn", "请求失败：${e.message ?: e.javaClass.simpleName}"))
@@ -514,6 +537,473 @@ private fun VoicePage(context: Context, prefs: Prefs) {
 }
 
 @Composable
+private fun DeployPage(prefs: Prefs) {
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    val installCommand = "curl -fsSL https://raw.githubusercontent.com/cvcxx000/agent-app/main/server/install.sh | sudo bash -s -- --port 8787 --credits 400"
+
+    var serverUrl by remember { mutableStateOf(prefs.serverUrl) }
+    var health by remember { mutableStateOf<ServerHealth?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var note by remember { mutableStateOf("") }
+    var noteBad by remember { mutableStateOf(false) }
+
+    var adminPass by remember { mutableStateOf("") }
+    var initCredits by remember { mutableStateOf(prefs.defaultCredits.toString()) }
+    var email by remember { mutableStateOf(prefs.serverEmail) }
+    var password by remember { mutableStateOf("") }
+    var account by remember {
+        mutableStateOf(
+            if (prefs.useServerAccount) ServerAccount(prefs.serverEmail, prefs.serverCredits, prefs.serverRole) else null
+        )
+    }
+
+    var adminDefault by remember { mutableStateOf(prefs.defaultCredits.toString()) }
+    var targetEmail by remember { mutableStateOf("") }
+    var targetCredits by remember { mutableStateOf("") }
+
+    var localUnlocked by remember { mutableStateOf(false) }
+    var pin by remember { mutableStateOf("") }
+    var localDefault by remember { mutableStateOf(prefs.defaultCredits.toString()) }
+    var localCredits by remember { mutableStateOf(prefs.credits.toString()) }
+
+    fun ok(text: String) { note = text; noteBad = false }
+    fun bad(text: String) { note = text; noteBad = true }
+
+    fun testConnection() {
+        if (serverUrl.isBlank()) { bad("先填服务器地址"); return }
+        busy = true
+        scope.launch {
+            try {
+                val h = withContext(Dispatchers.IO) { ServerApi(prefs).health(serverUrl) }
+                prefs.serverUrl = serverUrl
+                health = h
+                adminDefault = h.defaultCredits.toString()
+                ok("连接成功 · v${h.version} · ${h.users} 个账号 · 默认 ${h.defaultCredits} 分")
+            } catch (e: Exception) {
+                health = null
+                bad("连接失败：${e.message ?: e.javaClass.simpleName}")
+            } finally { busy = false }
+        }
+    }
+
+    fun applyAuth(auth: ServerAuth, message: String) {
+        prefs.serverUrl = serverUrl
+        prefs.applyServerAuth(auth)
+        account = auth.account
+        adminDefault = health?.defaultCredits?.toString() ?: prefs.defaultCredits.toString()
+        ok("$message · ${auth.account.email} · ${auth.account.credits} 分 · ${auth.account.role}")
+    }
+
+    fun doSetup() {
+        if (adminPass.length < 6) { bad("管理员密码至少 6 位"); return }
+        busy = true
+        scope.launch {
+            try {
+                val auth = withContext(Dispatchers.IO) {
+                    ServerApi(prefs).setup(serverUrl, adminPass, initCredits.toIntOrNull() ?: 400)
+                }
+                applyAuth(auth, "管理员初始化成功")
+                health = withContext(Dispatchers.IO) { ServerApi(prefs).health(serverUrl) }
+            } catch (e: Exception) {
+                bad("初始化失败：${e.message ?: e.javaClass.simpleName}")
+            } finally { busy = false }
+        }
+    }
+
+    fun doLogin() {
+        busy = true
+        scope.launch {
+            try {
+                val auth = withContext(Dispatchers.IO) { ServerApi(prefs).login(serverUrl, email, password) }
+                applyAuth(auth, "登录成功")
+            } catch (e: Exception) {
+                bad("登录失败：${e.message ?: e.javaClass.simpleName}")
+            } finally { busy = false }
+        }
+    }
+
+    fun doRegister() {
+        busy = true
+        scope.launch {
+            try {
+                val auth = withContext(Dispatchers.IO) { ServerApi(prefs).register(serverUrl, email, password) }
+                applyAuth(auth, "注册成功")
+            } catch (e: Exception) {
+                bad("注册失败：${e.message ?: e.javaClass.simpleName}")
+            } finally { busy = false }
+        }
+    }
+
+    fun saveServerDefault() {
+        val value = adminDefault.toIntOrNull() ?: return bad("默认积分要填数字")
+        busy = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { ServerApi(prefs).adminSetDefaultCredits(value) }
+                prefs.defaultCredits = value
+                health = withContext(Dispatchers.IO) { ServerApi(prefs).health(serverUrl) }
+                ok("默认积分已改为 $value，只影响新注册账号")
+            } catch (e: Exception) {
+                bad("修改失败：${e.message ?: e.javaClass.simpleName}")
+            } finally { busy = false }
+        }
+    }
+
+    fun saveUserCredits() {
+        val value = targetCredits.toIntOrNull() ?: return bad("积分要填数字")
+        if (targetEmail.isBlank()) return bad("填账号邮箱")
+        busy = true
+        scope.launch {
+            try {
+                val u = withContext(Dispatchers.IO) { ServerApi(prefs).adminSetUserCredits(targetEmail, value) }
+                if (u.email == prefs.serverEmail) {
+                    prefs.serverCredits = u.credits
+                    account = ServerAccount(u.email, u.credits, u.role)
+                }
+                ok("已把 ${u.email} 设为 ${u.credits} 分")
+            } catch (e: Exception) {
+                bad("修改失败：${e.message ?: e.javaClass.simpleName}")
+            } finally { busy = false }
+        }
+    }
+
+    fun unlockLocal() {
+        if (pin.length < 4) { bad("管理员 PIN 至少 4 位"); return }
+        if (!prefs.hasLocalAdmin) {
+            prefs.setLocalAdmin(pin)
+            localUnlocked = true
+            ok("本机管理员已设置")
+        } else if (prefs.verifyLocalAdmin(pin)) {
+            localUnlocked = true
+            ok("管理员已解锁")
+        } else {
+            bad("PIN 不对")
+        }
+        pin = ""
+    }
+
+    fun saveLocal() {
+        val d = localDefault.toIntOrNull() ?: return bad("默认积分要填数字")
+        val c = localCredits.toIntOrNull() ?: return bad("当前积分要填数字")
+        prefs.defaultCredits = d
+        prefs.credits = c
+        ok("本机默认 $d 分，当前 $c 分")
+    }
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F1B2D)), shape = RoundedCornerShape(16.dp)) {
+            Column(Modifier.padding(18.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("后端部署", fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                    Spacer(Modifier.width(8.dp))
+                    StatusPill(
+                        when {
+                            health != null -> "已连接"
+                            prefs.useServerAccount -> "已登录"
+                            else -> "未连接"
+                        },
+                        if (health != null) Green else Color(0xFFF7BA1E),
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "账号和积分放到你的服务器。默认 400 分，管理员能改，普通账号只读。",
+                    fontSize = 12.sp, color = Color(0xFFB8C2D1), lineHeight = 18.sp,
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("${if (prefs.useServerAccount) prefs.serverCredits else prefs.credits}", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text(" 积分", fontSize = 12.sp, color = Color(0xFFB8C2D1), modifier = Modifier.padding(top = 8.dp))
+                    Spacer(Modifier.weight(1f))
+                    Text(if (prefs.serverRole == "admin") "管理员" else "普通账号", fontSize = 12.sp, color = Color(0xFFB8C2D1))
+                }
+            }
+        }
+
+        SectionCard {
+            StepHead("01", "在服务器执行命令", "需要 Linux、Node.js 18+；脚本会装成 systemd 服务")
+            Spacer(Modifier.height(10.dp))
+            Surface(color = Color(0xFF1D2129), shape = RoundedCornerShape(10.dp)) {
+                Column(Modifier.padding(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("bash", fontSize = 10.sp, color = Color(0xFF86909C), fontFamily = FontFamily.Monospace)
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            "复制",
+                            Modifier.clickable {
+                                clipboard.setText(AnnotatedString(installCommand))
+                                ok("命令已复制")
+                            }.padding(4.dp),
+                            fontSize = 11.sp, color = Color(0xFF8FB4FF),
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        installCommand,
+                        fontSize = 11.sp, lineHeight = 17.sp,
+                        color = Color(0xFFE5E6EB), fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "没装 Node 先执行：curl -fsSL https://deb.nodesource.com/setup_20.x | sudo bash - && sudo apt-get install -y nodejs",
+                fontSize = 11.sp, color = Ink3, lineHeight = 16.sp,
+            )
+        }
+
+        SectionCard {
+            StepHead("02", "连接服务器", "公网地址形如 http://1.2.3.4:8787")
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = serverUrl, onValueChange = { serverUrl = it },
+                label = { Text("服务器地址") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                colors = fieldColors(),
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { testConnection() }, enabled = !busy,
+                    modifier = Modifier.weight(1f), shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Blue),
+                ) { Text(if (busy) "请稍等…" else "测试连接") }
+                OutlinedButton(
+                    onClick = { prefs.serverUrl = serverUrl; ok("地址已保存") },
+                    modifier = Modifier.weight(1f), shape = RoundedCornerShape(8.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Line),
+                ) { Text("只保存", color = Ink2) }
+            }
+            if (note.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(note, fontSize = 12.sp, color = if (noteBad) Warn else Green, lineHeight = 18.sp)
+            }
+        }
+
+        SectionCard {
+            StepHead("03", if (health?.initialized == false) "初始化管理员" else "登录 / 注册", "第一个管理员拥有改积分权限")
+            Spacer(Modifier.height(10.dp))
+            if (health?.initialized == false) {
+                OutlinedTextField(
+                    value = initCredits, onValueChange = { initCredits = it.filter { c -> c.isDigit() } },
+                    label = { Text("新账号默认积分") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    colors = fieldColors(),
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = adminPass, onValueChange = { adminPass = it },
+                    label = { Text("管理员密码（至少 6 位）") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth(), visualTransformation = PasswordVisualTransformation(),
+                    colors = fieldColors(),
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = { doSetup() }, enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Blue),
+                ) { Text("初始化并登录 admin@local") }
+            } else {
+                OutlinedTextField(
+                    value = email, onValueChange = { email = it },
+                    label = { Text("邮箱") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    colors = fieldColors(),
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = password, onValueChange = { password = it },
+                    label = { Text("密码") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth(), visualTransformation = PasswordVisualTransformation(),
+                    colors = fieldColors(),
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { doLogin() }, enabled = !busy,
+                        modifier = Modifier.weight(1f), shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Blue),
+                    ) { Text("登录") }
+                    OutlinedButton(
+                        onClick = { doRegister() }, enabled = !busy,
+                        modifier = Modifier.weight(1f), shape = RoundedCornerShape(8.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Line),
+                    ) { Text("注册普通账号", color = Ink2) }
+                }
+            }
+            account?.let { a ->
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color(0xFFF7F8FA)).padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Outlined.VerifiedUser, null, tint = if (a.role == "admin") Blue else Ink3, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(a.email, fontSize = 13.sp, color = Ink, fontWeight = FontWeight.Medium)
+                        Text("${a.role} · ${a.credits} 分", fontSize = 11.sp, color = Ink3)
+                    }
+                    Text(
+                        "退出", Modifier.clickable {
+                            prefs.clearServerAuth(); account = null; ok("已退出云端账号")
+                        }.padding(4.dp),
+                        fontSize = 12.sp, color = Warn,
+                    )
+                }
+            }
+        }
+
+        SectionCard {
+            StepHead("04", "管理员权限", "只有 admin 能改默认积分和账号积分")
+            Spacer(Modifier.height(10.dp))
+            if (account?.role == "admin") {
+                OutlinedTextField(
+                    value = adminDefault, onValueChange = { adminDefault = it.filter { c -> c.isDigit() } },
+                    label = { Text("新账号默认积分") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    colors = fieldColors(),
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = { saveServerDefault() }, enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Green),
+                ) { Text("保存默认积分") }
+                Spacer(Modifier.height(14.dp))
+                Text("改指定账号", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Ink)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = targetEmail, onValueChange = { targetEmail = it },
+                        label = { Text("账号邮箱") }, singleLine = true,
+                        modifier = Modifier.weight(1.4f), colors = fieldColors(),
+                    )
+                    OutlinedTextField(
+                        value = targetCredits, onValueChange = { targetCredits = it.filter { c -> c.isDigit() } },
+                        label = { Text("积分") }, singleLine = true,
+                        modifier = Modifier.weight(0.6f), colors = fieldColors(),
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { saveUserCredits() }, enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(8.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Line),
+                ) { Text("设置这个账号的积分", color = Ink2) }
+            } else {
+                Text(
+                    "当前账号不是管理员。默认积分和其他账号的积分只读；服务端会拒绝普通账号的修改请求。",
+                    fontSize = 12.sp, color = Ink3, lineHeight = 18.sp,
+                )
+            }
+        }
+
+        SectionCard {
+            StepHead("05", "本机管理员", "不接服务器也能锁住 400 分设置")
+            Spacer(Modifier.height(8.dp))
+            Text("默认 400 分，只有本机管理员能改；普通使用不显示修改入口。", fontSize = 12.sp, color = Ink3, lineHeight = 18.sp)
+            Spacer(Modifier.height(10.dp))
+            if (!localUnlocked) {
+                OutlinedTextField(
+                    value = pin, onValueChange = { pin = it.filter { c -> c.isDigit() } },
+                    label = { Text(if (prefs.hasLocalAdmin) "管理员 PIN" else "设置管理员 PIN（至少 4 位）") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    colors = fieldColors(),
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = { unlockLocal() }, enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Ink),
+                ) { Text(if (prefs.hasLocalAdmin) "解锁管理员" else "设置本机管理员") }
+            } else {
+                OutlinedTextField(
+                    value = localDefault, onValueChange = { localDefault = it.filter { c -> c.isDigit() } },
+                    label = { Text("默认积分") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    colors = fieldColors(),
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = localCredits, onValueChange = { localCredits = it.filter { c -> c.isDigit() } },
+                    label = { Text("当前账号积分") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    colors = fieldColors(),
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { saveLocal() }, enabled = !busy,
+                        modifier = Modifier.weight(1f), shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Blue),
+                    ) { Text("保存本机配置") }
+                    OutlinedButton(
+                        onClick = { localUnlocked = false; ok("已锁定管理员") },
+                        modifier = Modifier.weight(1f), shape = RoundedCornerShape(8.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Line),
+                    ) { Text("锁定", color = Ink2) }
+                }
+            }
+        }
+
+        Text(
+            "开源仓库：github.com/cvcxx000/agent-app · 默认 400 分，管理员可改",
+            Modifier.fillMaxWidth().padding(4.dp),
+            fontSize = 11.sp, color = Ink3,
+        )
+    }
+}
+
+@Composable
+private fun StepHead(no: String, title: String, sub: String) {
+    Row(verticalAlignment = Alignment.Top) {
+        Box(
+            Modifier.size(26.dp).clip(RoundedCornerShape(7.dp)).background(BlueSoft),
+            contentAlignment = Alignment.Center,
+        ) { Text(no, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Blue) }
+        Spacer(Modifier.width(9.dp))
+        Column {
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+            Text(sub, fontSize = 11.sp, color = Ink3, lineHeight = 16.sp)
+        }
+    }
+}
+
+@Composable
+private fun SectionCard(content: @Composable ColumnScope.() -> Unit) {
+    Card(colors = CardDefaults.cardColors(containerColor = Card), shape = RoundedCornerShape(14.dp)) {
+        Column(Modifier.padding(16.dp), content = content)
+    }
+}
+
+@Composable
+private fun StatusPill(text: String, dot: Color) {
+    Row(
+        Modifier.clip(RoundedCornerShape(20.dp)).background(Color(0x33FFFFFF)).padding(horizontal = 9.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(6.dp).clip(RoundedCornerShape(3.dp)).background(dot))
+        Spacer(Modifier.width(5.dp))
+        Text(text, fontSize = 11.sp, color = Color.White)
+    }
+}
+
+@Composable
+private fun fieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = Blue,
+    unfocusedBorderColor = Line,
+    focusedContainerColor = Color(0xFFF7F8FA),
+    unfocusedContainerColor = Color(0xFFF7F8FA),
+)
+
+@Composable
 private fun MePage(prefs: Prefs, onSettings: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Card(colors = CardDefaults.cardColors(containerColor = Card), shape = RoundedCornerShape(14.dp)) {
@@ -525,13 +1015,21 @@ private fun MePage(prefs: Prefs, onSettings: () -> Unit) {
                     ) { Text("A", color = Blue, fontSize = 22.sp, fontWeight = FontWeight.Bold) }
                     Spacer(Modifier.width(12.dp))
                     Column {
-                        Text(prefs.email.ifBlank { "本地账号" }, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink)
-                        Text("数据只存在这台手机", fontSize = 11.sp, color = Ink3)
+                        Text(
+                            if (prefs.useServerAccount) prefs.serverEmail else prefs.email.ifBlank { "本地账号" },
+                            fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink,
+                        )
+                        Text(
+                            if (prefs.useServerAccount) {
+                                if (prefs.serverRole == "admin") "云端账号 · 管理员" else "云端账号 · 普通账号"
+                            } else "本地账号 · 未接服务器",
+                            fontSize = 11.sp, color = Ink3,
+                        )
                     }
                 }
                 Spacer(Modifier.height(16.dp))
                 Row(verticalAlignment = Alignment.Bottom) {
-                    Text("${prefs.credits}", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Text("${prefs.availableCredits}", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Ink)
                     Text(" 积分", fontSize = 13.sp, color = Ink3, modifier = Modifier.padding(bottom = 5.dp))
                     Spacer(Modifier.weight(1f))
                     Text("1 分 = 1000 tokens", fontSize = 11.sp, color = Ink3)
@@ -545,16 +1043,24 @@ private fun MePage(prefs: Prefs, onSettings: () -> Unit) {
                 InfoRow("接口", prefs.baseUrl, onClick = onSettings)
                 HLine()
                 InfoRow("密钥", if (prefs.apiKey.isBlank()) "未配置" else "已配置", onClick = onSettings)
+                HLine()
+                InfoRow("服务端", if (prefs.serverUrl.isBlank()) "未部署" else prefs.serverUrl, onClick = onSettings)
+                HLine()
+                InfoRow("默认积分", "${prefs.defaultCredits} 分", onClick = onSettings)
             }
         }
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFFF7F8FA)), shape = RoundedCornerShape(14.dp)) {
             Text(
-                "第一版是本地账本：不上传账号，不联网记账。换手机或清数据后额度会重置；要做真订阅，后面接服务端。",
+                if (prefs.useServerAccount) {
+                    "账号和积分在服务器记账。默认积分由管理员改；普通账号只能看自己的积分，服务端会拒绝越权修改。"
+                } else {
+                    "还没接服务器，当前是本机账本。默认 ${prefs.defaultCredits} 分，本机管理员可改；普通使用不显示修改入口。"
+                },
                 Modifier.padding(14.dp), fontSize = 12.sp, color = Ink3, lineHeight = 18.sp,
             )
         }
         Spacer(Modifier.weight(1f))
-        Text("Agent for Android · 1.0.0", Modifier.fillMaxWidth(), fontSize = 11.sp, color = Ink3)
+        Text("Agent for Android · 1.1.0", Modifier.fillMaxWidth(), fontSize = 11.sp, color = Ink3)
     }
 }
 
