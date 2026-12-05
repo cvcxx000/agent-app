@@ -14,6 +14,20 @@
 - 本机管理员 PIN：不接服务器时也能锁住积分设置
 - 兼容任意 OpenAI 格式接口：Base URL + API Key + 模型名
 
+## 界面预览
+
+![五页界面预览](docs/previews/overview.png)
+
+| 对话 | 文件 | 语音 |
+| --- | --- | --- |
+| ![对话](docs/previews/chat.png) | ![文件](docs/previews/files.png) | ![语音](docs/previews/voice.png) |
+
+| 部署 | 我的 |
+| --- | --- |
+| ![部署](docs/previews/deploy.png) | ![我的](docs/previews/me.png) |
+
+预览图带斜向水印，来源：`cvcxx000/agent-app`。
+
 ## 后端部署
 
 服务器需要 Linux + Node.js 18+：
