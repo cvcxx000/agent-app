@@ -14,6 +14,11 @@
 - 本机管理员 PIN：不接服务器时也能锁住积分设置
 - 兼容任意 OpenAI 格式接口：Base URL + API Key + 模型名
 
+## 相关仓库
+
+- [agent-api](https://github.com/cvcxx000/agent-api)：旧版网页 / 终端工具型 Agent API，包含网页界面、终端 TUI、Skill、工作流、子 Agent 和 Python 工具执行。
+- 本仓库 `agent-app`：新的原生 Android 客户端，不套 WebView；服务端部署、账号和积分以这里的 Node 服务为准。
+
 ## 界面预览
 
 ![五页界面预览](docs/previews/overview.png)
